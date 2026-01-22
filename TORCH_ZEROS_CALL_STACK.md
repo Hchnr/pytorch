@@ -43,6 +43,23 @@ for __name in dir(_C._VariableFunctions):
 - `torch.zeros` 实际上是从C++扩展模块 `torch._C._VariableFunctions` 导入的函数
 - 这些函数在模块初始化时通过 `from torch._C import *` 加载
 
+### 1.2（补充）`torch._C._VariableFunctions.zeros` 在 Python 侧“长什么样”
+
+`torch._C._VariableFunctions.zeros` 本质上是 **C++ 扩展注册到 `torch._C._VariableFunctionsClass` 上的一个内建方法（`PyCFunction`）**。在 Python 侧，你通常能观察到这些特征：
+
+```python
+import torch, inspect
+
+f = torch._C._VariableFunctions.zeros
+print(f)                   # <built-in method zeros of torch._C._VariableFunctionsClass object at 0x...>
+print(type(f))             # builtin_function_or_method / builtin_method（依 Python 版本略有差异）
+print(f.__module__)        # "torch"（torch/__init__.py 里会把 __module__ 设成 torch）
+print(f.__doc__[:120])     # 文档字符串（签名 + 说明）
+print(inspect.signature(torch.zeros))
+```
+
+注意：`torch.zeros` 和 `torch._C._VariableFunctions.zeros` 指向同一个底层实现，只是 `torch/__init__.py` 会把 `_C._VariableFunctions` 里的函数“复制/暴露”到 `torch` 命名空间。
+
 ---
 
 ## 2. C++绑定层（自动生成）
@@ -97,6 +114,57 @@ void gatherTorchFunctions${shard_id}(std::vector<PyMethodDef> &torch_functions) 
 ${py_methods}
 
 } // namespace torch::autograd
+```
+
+### 2.2.1（补充）生成的 `zeros` 绑定函数（形态示例）
+
+最终生成的 `torch.zeros` 绑定函数会像一类典型的 `THPVariable_<op>` 入口函数：
+
+- 使用 `PythonArgParser` 解析 `zeros(*size, *, out=None, dtype=None, layout=..., device=None, pin_memory=..., requires_grad=...)`
+- 处理 `__torch_function__`（如有）
+- **无 out**：走 functional variant（通常会调用到 `at::zeros_symint(...)`）
+- **有 out**：先 `check_out_type_matches(...)` 再走 out variant（通常是 `at::zeros_out(...)` / `at::zeros_outf(...)`）
+
+你可以在 `torch/csrc/autograd/python_torch_functions_manual.cpp` 里看到同一风格的真实函数（例如 `torch.range`），其结构与生成的 `torch.zeros` 十分接近：签名不同，但“解析参数 → 调用 ATen → wrap 返回值”的骨架一致。
+
+```70:113:torch/csrc/autograd/python_torch_functions_manual.cpp
+static PyObject* THPVariable_range(
+    PyObject* self,
+    PyObject* args,
+    PyObject* kwargs) {
+  HANDLE_TH_ERRORS
+  static PythonArgParser parser({
+      "range(Scalar start, Scalar end, Scalar step=1, *, Tensor out=None, ScalarType dtype=None, Layout layout=torch.strided, Device device=None, bool requires_grad=False)",
+  });
+
+  ParsedArgs<8> parsed_args;
+  auto r = parser.parse(args, kwargs, parsed_args);
+
+  if (r.idx == 0) {
+    if (r.isNone(3)) {
+      const auto options = TensorOptions()
+                               .dtype(r.scalartype(4))
+                               .device(r.device(6))
+                               .layout(r.layout(5))
+                               .requires_grad(r.toBool(7));
+      return wrap(
+          dispatch_range(r.scalar(0), r.scalar(1), r.scalar(2), options));
+    } else {
+      check_out_type_matches(
+          r.tensor(3),
+          r.scalartype(4),
+          r.isNone(4),
+          r.layout(5),
+          r.device(6),
+          r.isNone(6));
+      return wrap(
+          dispatch_range(r.scalar(0), r.scalar(1), r.scalar(2), r.tensor(3))
+              .set_requires_grad(r.toBool(7)));
+    }
+  }
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
 ```
 
 ### 2.3 模块初始化
